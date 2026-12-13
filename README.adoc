@@ -2,6 +2,8 @@
 
 This API is deployed at https://api.relaton.org for public access.
 
+NOTE: This repository holds the retired AWS Lambda implementation. Since the Cloudflare Workers migration, https://api.relaton.org is served by https://github.com/relaton/relaton-api-js (the `/v3` API); the `/api/v1/*` routes documented below are no longer served there.
+
 == Getting Started
 
 image:https://github.com/relaton/api.relaton.org/actions/workflows/ci.yml/badge.svg["build, link="https://github.com/relaton/api.relaton.org/actions/workflows/ci.yml"]
@@ -46,14 +48,14 @@ The `/api/v1/document` endpoint allow us to fetch any of the supported standards
 [source]
 ----
 Method: GET
-Endpoint: /api/v1/standard
+Endpoint: /api/v1/document
 Content-Type: application/xml
 Parameters: code (required), year, all_parts, keep_year
 
 Examples:
-/api/v1/standard?code=ISO 19115-1&year=2014&all_parts=true,keep_year=false
-/api/v1/standard?code=ISO 19115-1:2014&all_parts=true
-/api/v1/standard?code=ISO 19115-1
+/api/v1/document?code=ISO 19115-1&year=2014&all_parts=true,keep_year=false
+/api/v1/document?code=ISO 19115-1:2014&all_parts=true
+/api/v1/document?code=ISO 19115-1
 ----
 
 **Response**
