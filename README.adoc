@@ -4,6 +4,23 @@ This API is deployed at https://api.relaton.org for public access.
 
 NOTE: This repository holds the retired AWS Lambda implementation. Since the Cloudflare Workers migration, https://api.relaton.org is served by https://github.com/relaton/relaton-api-js (the `/v3` API); the `/api/v1/*` routes documented below are no longer served there.
 
+== Cloudflare Workers deployment and operations
+
+The Worker's code and its production configuration live in
+https://github.com/relaton/relaton-api-js (relaton/relaton-api-js);
+this repository holds the rollout, the capacity plan and the scheduled jobs:
+
+* link:docs/remote-cache-rollout.adoc[Remote cache: production rollout, capacity and operations]
+  — the rollout checklist for the shared read-through cache
+  (relaton/api.relaton.org#56), the storage/capacity budget, the edge-caching
+  contract, the write-protection model, the refresh and retirement job, the
+  alert thresholds, and the kill switch and rollback.
+* `.github/workflows/remote-cache-warm.yml` — the scheduled refresh of the
+  most-requested remote-cache keys and the retirement of expired rows
+  (`workflow_dispatch` only until `REMOTE_CACHE_WARM_ENABLED=1` is set).
+* `.github/workflows/remote-cache-alerts.yml` — the daily threshold check
+  (`workflow_dispatch` only until `REMOTE_CACHE_ALERTS_ENABLED=1` is set).
+
 == Getting Started
 
 image:https://github.com/relaton/api.relaton.org/actions/workflows/ci.yml/badge.svg["build, link="https://github.com/relaton/api.relaton.org/actions/workflows/ci.yml"]

@@ -1,0 +1,186 @@
+name: remote-cache-alerts
+
+# Daily check of the remote cache against the thresholds of
+# docs/remote-cache-rollout.adoc section 7. Reads Analytics Engine SQL and the
+# Worker's status probe, writes the measurements to the step summary, and
+# opens or updates one tracking issue `remote cache: alert` in this repository
+# when a threshold is crossed (closing it when every signal is clear).
+#
+# Configure in this repository (merging this file configures nothing):
+#   secrets.CLOUDFLARE_API_TOKEN   Account Analytics: Read, Workers Scripts: Read,
+#                                  D1: Read
+#   secrets.CLOUDFLARE_ACCOUNT_ID
+#   secrets.RELATON_ADMIN_TOKEN    the Worker's ADMIN_TOKEN (the status probe;
+#                                  without it the D1 thresholds are skipped)
+#   vars.REMOTE_CACHE_ALERTS_ENABLED = 1   turns the daily schedule on; unset,
+#                                          only workflow_dispatch runs
+
+on:
+  workflow_dispatch:
+  schedule:
+    # Daily, off the top of the hour, after the warm job has run.
+    - cron: "52 7 * * *"
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  check:
+    if: github.event_name == 'workflow_dispatch' || vars.REMOTE_CACHE_ALERTS_ENABLED == '1'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Measure and judge
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CF_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CF_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          ADMIN_TOKEN: ${{ secrets.RELATON_ADMIN_TOKEN }}
+          API_BASE: https://api.relaton.org
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+
+          ae() {
+            curl -sS --fail-with-body \
+              "https://api.cloudflare.com/client/v4/accounts/${CF_ACCOUNT_ID}/analytics_engine/sql" \
+              -H "Authorization: Bearer ${CF_API_TOKEN}" --data "$1"
+          }
+          agg() { # agg <file> <event> -> integer count
+            jq -r --arg e "$2" '(([.data[]? | select(.event == $e) | (.n | tonumber)] | add) // 0) | floor' "$1"
+          }
+          pct() { awk -v a="$1" -v b="$2" 'BEGIN{ if (b == 0) printf "%.0f", 0; else printf "%.0f", 100 * a / b }'; }
+
+          # --- 1. the last hour (the threshold window) ---
+          ae "SELECT blob1 AS event, SUM(_sample_interval) AS n
+              FROM relaton_api_requests
+              WHERE index1 = 'remote_cache' AND timestamp > NOW() - INTERVAL '1' HOUR
+              GROUP BY event FORMAT JSON" > ev.json
+
+          # --- 2. the last 24 h (for the report) ---
+          ae "SELECT blob1 AS event, SUM(_sample_interval) AS n
+              FROM relaton_api_requests
+              WHERE index1 = 'remote_cache' AND timestamp > NOW() - INTERVAL '1' DAY
+              GROUP BY event FORMAT JSON" > day.json
+
+          # --- 3. upstream latency ---
+          ae "SELECT blob3 AS host,
+                     quantileWeighted(0.95, double2, _sample_interval) AS p95,
+                     SUM(_sample_interval) AS n
+              FROM relaton_api_requests
+              WHERE index1 = 'remote_cache' AND blob3 != ''
+                AND timestamp > NOW() - INTERVAL '1' DAY
+              GROUP BY host ORDER BY n DESC FORMAT JSON" > p95.json
+
+          miss=$(agg ev.json miss);        stale=$(agg ev.json stale)
+          ue=$(agg ev.json upstream_error); rf=$(agg ev.json revalidate_failed)
+          ir=$(agg ev.json identity_rejected); r2m=$(agg ev.json r2_miss)
+          attempts=$(( miss + stale + ue + rf + ir ))
+          failures=$(( ue + rf + ir ))
+          fail_pct=$(pct "$failures" "$attempts")
+          stale_pct=$(pct "$stale" "$(( stale + miss ))")
+
+          # --- 4. D1 rows and the estimated spend (status probe) ---
+          entries=0; ok_rows=0; neg_rows=0; est_d1=0; est_r2=0; status_note="ok"
+          code=$(curl -sS -o status.json -w '%{http_code}' --max-time 60 \
+            -X POST "${API_BASE}/admin/remote-fetch" \
+            -H "Authorization: Bearer ${ADMIN_TOKEN:-}" \
+            -H 'content-type: application/json' -d '{}') || code=000
+          if [ "$code" = "200" ]; then
+            entries=$(jq -r '.cache.entries // 0' status.json)
+            ok_rows=$(jq -r '.cache.ok // 0' status.json)
+            neg_rows=$(jq -r '.cache.negative // 0' status.json)
+            json_bytes=$(jq -r '.cache.payloadBytes // 0' status.json)
+            est_d1=$(awk -v ok="$ok_rows" -v neg="$neg_rows" 'BEGIN{ printf "%.1f", (ok * 625 + neg * 400) / 1048576 }')
+            est_r2=$(awk -v b="$json_bytes" 'BEGIN{ printf "%.2f", (b * 3) / 1073741824 }')
+          else
+            status_note="status probe answered ${code} (ADMIN_TOKEN?) — D1 thresholds skipped"
+          fi
+          neg_pct=$(pct "$neg_rows" "$entries")
+
+          # --- 5. thresholds (docs/remote-cache-rollout.adoc section 7.3) ---
+          alerts=(); warns=()
+          if [ "$fail_pct" -ge 20 ]; then alerts+=("upstream failure share ${fail_pct}% (>= 20%) — consider REMOTE_CACHE_DISABLED")
+          elif [ "$fail_pct" -ge 5 ]; then warns+=("upstream failure share ${fail_pct}% (>= 5%)"); fi
+          if [ "$rf" -ge 100 ]; then alerts+=("revalidate_failed ${rf} in 1 h (>= 100)")
+          elif [ "$rf" -ge 10 ]; then warns+=("revalidate_failed ${rf} in 1 h (>= 10)"); fi
+          if [ "$stale_pct" -ge 50 ]; then alerts+=("stale-serve share ${stale_pct}% (>= 50%)")
+          elif [ "$stale_pct" -ge 25 ]; then warns+=("stale-serve share ${stale_pct}% (>= 25%)"); fi
+          if [ "$ir" -gt 0 ]; then alerts+=("identity_rejected ${ir} in 1 h"); fi
+          if [ "$r2m" -gt 0 ]; then alerts+=("r2_miss ${r2m} in 1 h — row without blob"); fi
+          if [ "$code" = "200" ]; then
+            if [ "$neg_pct" -ge 60 ]; then alerts+=("negative rows ${neg_pct}% of the table (>= 60%)")
+            elif [ "$neg_pct" -ge 40 ]; then warns+=("negative rows ${neg_pct}% of the table (>= 40%)"); fi
+            if awk -v v="$est_d1" 'BEGIN{ exit !(v >= 100) }'; then alerts+=("D1 estimate ${est_d1} MB (>= 100 MB budget) — sweep now")
+            elif awk -v v="$est_d1" 'BEGIN{ exit !(v >= 50) }'; then warns+=("D1 estimate ${est_d1} MB (>= 50 MB)"); fi
+            if awk -v v="$est_r2" 'BEGIN{ exit !(v >= 3) }'; then alerts+=("R2 estimate ${est_r2} GB (>= 3 GB budget)")
+            elif awk -v v="$est_r2" 'BEGIN{ exit !(v >= 1.5) }'; then warns+=("R2 estimate ${est_r2} GB (>= 1.5 GB)"); fi
+          fi
+
+          # --- 6. the report ---
+          {
+            echo "### remote cache — $(date -u +%Y-%m-%dT%H:%MZ)"
+            echo ""
+            echo "| metric | value |"
+            echo "|---|---|"
+            echo "| events, last hour (miss / stale / upstream_error / revalidate_failed / identity_rejected / r2_miss) | ${miss} / ${stale} / ${ue} / ${rf} / ${ir} / ${r2m} |"
+            echo "| upstream failure share (1 h) | ${fail_pct}% |"
+            echo "| stale-serve share (1 h) | ${stale_pct}% |"
+            echo "| rows (entries / ok / negative) | ${entries} / ${ok_rows} / ${neg_rows} |"
+            echo "| negative share | ${neg_pct}% |"
+            echo "| D1 estimate | ${est_d1} MB of 100 MB |"
+            echo "| R2 estimate (3x json bytes) | ${est_r2} GB of 3 GB |"
+            echo "| status probe | ${status_note} |"
+            echo ""
+            echo "Upstream p95 (24 h, by host):"
+            echo ""
+            echo "| host | p95 ms | n |"
+            echo "|---|---|---|"
+            jq -r '.data[]? | "| \(.host) | \(.p95 | tonumber | floor) | \(.n | tonumber | floor) |"' p95.json || true
+            echo ""
+            echo "Event mix, last 24 h:"
+            echo ""
+            echo "| event | n |"
+            echo "|---|---|"
+            jq -r '.data[]? | "| \(.event) | \(.n | tonumber | floor) |"' day.json || true
+            echo ""
+            if [ "${#warns[@]}" -gt 0 ]; then
+              echo "**Warnings**"
+              for w in "${warns[@]}"; do echo "- ${w}"; done
+            fi
+            if [ "${#alerts[@]}" -gt 0 ]; then
+              echo "**Alerts**"
+              for a in "${alerts[@]}"; do echo "- ${a}"; done
+            fi
+            if [ "${#warns[@]}" -eq 0 ] && [ "${#alerts[@]}" -eq 0 ]; then
+              echo "All remote-cache signals within threshold."
+            fi
+          } > report.md
+          cat report.md >> "$GITHUB_STEP_SUMMARY"
+
+          # --- 7. one tracking issue ---
+          title="remote cache: alert"
+          existing=$(gh issue list -R "$GITHUB_REPOSITORY" --search "\"$title\" in:title" \
+            --state open --json number --jq '.[0].number')
+          if [ "${#alerts[@]}" -eq 0 ]; then
+            if [ -n "$existing" ]; then
+              printf 'All remote-cache signals are back within threshold (run: %s).\n' "$RUN_URL" > comment.md
+              gh issue comment "$existing" -R "$GITHUB_REPOSITORY" --body-file comment.md >/dev/null
+              gh issue close "$existing" -R "$GITHUB_REPOSITORY" >/dev/null
+            fi
+            exit 0
+          fi
+          {
+            echo "The remote cache is outside its thresholds (relaton/api.relaton.org#56; docs/remote-cache-rollout.adoc section 7)."
+            echo ""
+            cat report.md
+            echo ""
+            echo "Run: ${RUN_URL} — maintained by remote-cache-alerts.yml (daily)."
+          } > body.md
+          if [ -n "$existing" ]; then
+            gh issue comment "$existing" -R "$GITHUB_REPOSITORY" --body-file body.md >/dev/null
+          else
+            gh issue create -R "$GITHUB_REPOSITORY" --title "$title" --body-file body.md >/dev/null
+          fi
+          exit 1
