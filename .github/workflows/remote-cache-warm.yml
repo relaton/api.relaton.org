@@ -1,0 +1,269 @@
+name: remote-cache-warm
+
+# Refresh the most-requested remote-cache keys and retire the entries past
+# their stale window (relaton/api.relaton.org#56).
+#
+# Design, budget and thresholds: docs/remote-cache-rollout.adoc (sections 3
+# and 6). The remote cache's write path has no public surface: the only door is
+# `POST /admin/remote-fetch` on the Worker, gated by ADMIN_TOKEN, which warms
+# identifiers through the same adapter, validation and upstream guard rails as
+# a cold read. This workflow is the scheduler in front of it.
+#
+# Configure in this repository (merging this file configures nothing):
+#   secrets.CLOUDFLARE_API_TOKEN   Account Analytics: Read (AE SQL),
+#                                  Workers Scripts: Read (live DB binding),
+#                                  D1: Edit (retire only, with apply_retire)
+#   secrets.CLOUDFLARE_ACCOUNT_ID
+#   secrets.RELATON_ADMIN_TOKEN    the Worker's ADMIN_TOKEN
+#   vars.REMOTE_CACHE_WARM_ENABLED = 1   turns the daily schedule on; unset,
+#                                        only workflow_dispatch runs
+#
+# The retire job is a dry run unless apply_retire=true: it counts what would
+# go and deletes nothing. R2 blobs are NOT deleted here - the bucket's
+# lifecycle rule (prefix `remote/`, 45 days) does that, see section 3.5.
+
+on:
+  workflow_dispatch:
+    inputs:
+      source:
+        description: "top = rank keys from Analytics Engine; inline = use `identifiers`; skip = warm nothing"
+        type: choice
+        options: [top, inline, skip]
+        default: top
+      identifiers:
+        description: "warm list for source=inline, one identifier per line"
+        type: string
+        default: ""
+      limit:
+        description: "how many top keys to warm (source=top)"
+        type: number
+        default: 40
+      dry_run:
+        description: "print the warm list without calling the Worker"
+        type: boolean
+        default: false
+      apply_retire:
+        description: "delete the expired D1 rows (default: count only)"
+        type: boolean
+        default: false
+      retire_max_batches:
+        description: "cap on retire batches (500 rows each)"
+        type: number
+        default: 20
+  schedule:
+    # 03:41 UTC, off the hour: the daily refresh, small and off-peak.
+    - cron: "41 3 * * *"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: remote-cache-warm
+  cancel-in-progress: false
+
+env:
+  API_BASE: https://api.relaton.org
+  CHUNK: "5"
+  # After a chunk that trips the upstream: sleep, then stop the run.
+  BACKOFF_SECONDS: "600"
+  PAUSE_SECONDS: "2"
+
+jobs:
+  warm:
+    if: github.event_name == 'workflow_dispatch' || vars.REMOTE_CACHE_WARM_ENABLED == '1'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Build the warm list
+        env:
+          SRC: ${{ inputs.source }}
+          LIMIT: ${{ inputs.limit || 40 }}
+          IDENTIFIERS: ${{ inputs.identifiers }}
+          CF_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CF_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+          SRC="${SRC:-top}"
+          LIMIT="${LIMIT:-40}"
+          case "$LIMIT" in (*[!0-9]*|'') echo "::error::limit must be a number"; exit 1 ;; esac
+          : > keys.txt
+          if [ "$SRC" = "inline" ]; then
+            printf '%s\n' "${IDENTIFIERS:-}" | sed 's/\r$//' | sed '/^[[:space:]]*$/d' > keys.txt
+          elif [ "$SRC" = "top" ]; then
+            # Rank by the events a key caused over 7 days: a miss (an upstream
+            # call), a stale serve, an expired negative, a 304. A fresh-window
+            # hit writes no `remote_cache` datapoint (docs, section 7.1), so
+            # the ranking under-counts the hottest keys slightly - every key
+            # here has already cost an upstream call.
+            sql="SELECT blob5 AS key, SUM(_sample_interval) AS events
+                 FROM relaton_api_requests
+                 WHERE index1 = 'remote_cache'
+                   AND timestamp > NOW() - INTERVAL '7' DAY
+                   AND blob5 LIKE 'doi:%'
+                   AND blob1 IN ('miss','stale','negative_expired','not_modified')
+                 GROUP BY key ORDER BY events DESC LIMIT ${LIMIT} FORMAT JSON"
+            curl -sS --fail-with-body \
+              "https://api.cloudflare.com/client/v4/accounts/${CF_ACCOUNT_ID}/analytics_engine/sql" \
+              -H "Authorization: Bearer ${CF_API_TOKEN}" --data "$sql" > top.json
+            # the SQL itself limits to $LIMIT; no `head` after jq (SIGPIPE)
+            jq -r '.data[]?.key' top.json > keys.txt
+          fi
+          total=$(grep -c . keys.txt || true)
+          echo "warm list: ${total} identifier(s) (source=${SRC})"
+          if [ "$total" -gt 0 ]; then
+            head -n 20 keys.txt
+            [ "$total" -le 20 ] || echo "... ${total} in total"
+          fi
+          {
+            echo "### remote-cache-warm"
+            echo ""
+            echo "- source: \`${SRC}\`, ${total} identifier(s)"
+            echo ""
+            echo "| chunk | stored | not_found | skipped | failed | breaker_open |"
+            echo "|---|---|---|---|---|---|"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Warm through /admin/remote-fetch
+        env:
+          DRY_RUN: ${{ inputs.dry_run || false }}
+          ADMIN_TOKEN: ${{ secrets.RELATON_ADMIN_TOKEN }}
+        run: |
+          set -euo pipefail
+          total=$(grep -c . keys.txt || true)
+          if [ "$total" -eq 0 ]; then echo "nothing to warm"; exit 0; fi
+          if [ "${DRY_RUN}" = "true" ]; then
+            echo "dry run: the list above would be warmed"
+            exit 0
+          fi
+          if [ -z "${ADMIN_TOKEN:-}" ]; then
+            echo "::error::RELATON_ADMIN_TOKEN is not set (the Worker's ADMIN_TOKEN)"
+            exit 1
+          fi
+          i=1
+          chunk_no=0
+          while [ "$i" -le "$total" ]; do
+            chunk_no=$((chunk_no + 1))
+            ids=$(sed -n "${i},$((i + CHUNK - 1))p" keys.txt)
+            # JSON body from the chunk, one identifier per line -> array of strings
+            body=$(printf '%s\n' "$ids" | jq -R . | jq -s '{identifiers: .}')
+            code=$(curl -sS -o resp.json -w '%{http_code}' --max-time 300 \
+              -X POST "${API_BASE}/admin/remote-fetch" \
+              -H "Authorization: Bearer ${ADMIN_TOKEN}" \
+              -H 'content-type: application/json' \
+              --data "$body") || code=000
+            if [ "$code" = "403" ]; then
+              echo "::error::admin token rejected (403): check RELATON_ADMIN_TOKEN"
+              exit 1
+            fi
+            if [ "$code" != "200" ]; then
+              echo "::error::remote-fetch answered ${code}: $(head -c 500 resp.json 2>/dev/null || true)"
+              exit 1
+            fi
+            stored=$(jq '[.warmed[] | select(.outcome == "stored")] | length' resp.json)
+            notfound=$(jq '[.warmed[] | select(.outcome == "not_found")] | length' resp.json)
+            skipped=$(jq '[.warmed[] | select(.outcome == "skipped")] | length' resp.json)
+            failed=$(jq '[.warmed[] | select(.outcome == "failed")] | length' resp.json)
+            open=$(jq '[.cache.hosts[]? | select(.open)] | length' resp.json)
+            echo "chunk ${chunk_no}: stored=${stored} not_found=${notfound} skipped=${skipped} failed=${failed} breaker_open=${open}"
+            echo "| ${chunk_no} | ${stored} | ${notfound} | ${skipped} | ${failed} | ${open} |" >> "$GITHUB_STEP_SUMMARY"
+            # Global back-off: the per-host breaker in the answer is the
+            # isolate's own circuit breaker; a chunk that trips it or fails
+            # three times stops the run. The remaining keys wait for tomorrow.
+            if [ "$open" -gt 0 ] || [ "$failed" -ge 3 ]; then
+              echo "::warning::upstream back-off: breaker_open=${open} failed=${failed}; sleeping ${BACKOFF_SECONDS}s and stopping the run"
+              sleep "${BACKOFF_SECONDS}"
+              echo "" >> "$GITHUB_STEP_SUMMARY"
+              echo "**Stopped early: upstream back-off** (breaker open or 3 failures in a chunk)." >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            [ "$failed" -eq 0 ] || sleep 30
+            i=$((i + CHUNK))
+            sleep "${PAUSE_SECONDS}"
+          done
+          echo "warmed ${total} identifier(s) in ${chunk_no} chunk(s)"
+
+  retire:
+    if: github.event_name == 'workflow_dispatch' || vars.REMOTE_CACHE_WARM_ENABLED == '1'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Find the live database and show the flags
+        env:
+          CF_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CF_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+          settings=$(curl -sS --fail-with-body \
+            "https://api.cloudflare.com/client/v4/accounts/${CF_ACCOUNT_ID}/workers/scripts/api-relaton-org/settings" \
+            -H "Authorization: Bearer ${CF_API_TOKEN}")
+          db=$(echo "$settings" | jq -r '.result.bindings[] | select(.type == "d1" and .name == "DB") | .id' | head -1)
+          if [ -z "$db" ] || [ "$db" = "null" ]; then
+            echo "::error::no d1 binding named DB in the worker settings"
+            exit 1
+          fi
+          echo "DB_ID=${db}" >> "$GITHUB_ENV"
+          echo "live database: ${db}"
+          echo "$settings" | jq -r '.result.bindings[]
+            | select(.type == "plain_text")
+            | select(.name | startswith("REMOTE_CACHE") or . == "BLUEGREEN" or . == "LIVE_DB_ID")
+            | "  \(.name)=\(.text // "")"' | tee -a "$GITHUB_STEP_SUMMARY" || true
+
+      - name: Count what the sweep would retire
+        env:
+          CF_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CF_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+          sql="SELECT COUNT(*) AS expired,
+                      COALESCE(SUM(status = 'ok'), 0) AS ok,
+                      COALESCE(SUM(status = 'not_found'), 0) AS negative,
+                      COALESCE(SUM(payload_bytes), 0) AS json_bytes
+               FROM remote_cache
+               WHERE (status = 'ok'
+                      AND stale_until < strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+                  OR (status = 'not_found'
+                      AND valid_until < strftime('%Y-%m-%dT%H:%M:%fZ','now','-1 day'))"
+          out=$(jq -n --arg sql "$sql" '{sql: $sql}' | curl -sS --fail-with-body -X POST \
+            "https://api.cloudflare.com/client/v4/accounts/${CF_ACCOUNT_ID}/d1/database/${DB_ID}/query" \
+            -H "Authorization: Bearer ${CF_API_TOKEN}" -H 'content-type: application/json' --data @-)
+          echo "$out" | jq -r '.result[0].results[0]' | tee retire-count.json
+          echo ""
+          {
+            echo ""
+            echo "**Expired rows (retire candidates):** $(jq -r '.expired' retire-count.json) — ok $(jq -r '.ok' retire-count.json), negative $(jq -r '.negative' retire-count.json), json bytes $(jq -r '.json_bytes' retire-count.json)"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Retire (delete expired rows)
+        env:
+          APPLY: ${{ inputs.apply_retire || false }}
+          MAX_BATCHES: ${{ inputs.retire_max_batches || 20 }}
+          CF_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CF_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+          if [ "${APPLY}" != "true" ]; then
+            echo "dry run: pass apply_retire=true (workflow_dispatch) to delete the rows counted above"
+            exit 0
+          fi
+          case "$MAX_BATCHES" in (*[!0-9]*|'') echo "::error::retire_max_batches must be a number"; exit 1 ;; esac
+          batches=0
+          while [ "$batches" -lt "$MAX_BATCHES" ]; do
+            sql="DELETE FROM remote_cache
+                 WHERE (namespace, key) IN (
+                   SELECT namespace, key FROM remote_cache
+                   WHERE (status = 'ok'
+                          AND stale_until < strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+                      OR (status = 'not_found'
+                          AND valid_until < strftime('%Y-%m-%dT%H:%M:%fZ','now','-1 day'))
+                   LIMIT 500)"
+            out=$(jq -n --arg sql "$sql" '{sql: $sql}' | curl -sS --fail-with-body -X POST \
+              "https://api.cloudflare.com/client/v4/accounts/${CF_ACCOUNT_ID}/d1/database/${DB_ID}/query" \
+              -H "Authorization: Bearer ${CF_API_TOKEN}" -H 'content-type: application/json' --data @-)
+            deleted=$(echo "$out" | jq -r '.result[0].meta.changes // .result[0].meta.rows_written // 0')
+            echo "batch $((batches + 1)): deleted ${deleted}"
+            [ "$deleted" -gt 0 ] || break
+            batches=$((batches + 1))
+          done
+          echo "retired in ${batches} batch(es); R2 blobs are left to the bucket lifecycle rule"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "Retired in ${batches} batch(es) (500 rows each)." >> "$GITHUB_STEP_SUMMARY"

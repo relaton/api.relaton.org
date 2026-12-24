@@ -1,0 +1,1029 @@
+= Remote cache: production rollout, capacity and operations
+:source-highlighter: rouge
+:toc:
+:toclevels: 2
+
+Tracking issue: https://github.com/relaton/api.relaton.org/issues/56.
+Implementation: https://github.com/relaton/relaton-api-js/pull/309 (merged, ships
+dark). Client side: https://github.com/relaton/relaton/issues/910.
+
+This is the operator document for the **shared read-through cache** ("remote
+cache") of `api.relaton.org` — the Worker path that answers
+`GET /v3/documents/{key}` for a key the dataset does not hold, by fetching it
+once from an upstream (today: DOI via `doi.org` and `api.crossref.org`),
+validating it, storing it in D1 + R2, and serving it to every client after
+that.
+
+The Worker's code and configuration live in `relaton/relaton-api-js`; this
+repository owns the rollout, the budget, the schedule and the alerts. Nothing
+in this document changes production by itself.
+
+== 1. The surface as shipped
+
+The feature merged *dark*: `wrangler.jsonc` in `relaton/relaton-api-js` sets no
+`REMOTE_CACHE_*` var, so a default deployment never reads or writes a remote
+entry.
+
+=== 1.1 Flags
+
+All three are plain `vars` in `relaton/relaton-api-js` `wrangler.jsonc`
+(`packages/relaton-api/src/remote/config.ts`). Truthy = `1|true|yes|on`.
+
+[cols="2,1,4"]
+|===
+| Var | Value | Effect
+
+| `REMOTE_CACHE_NAMESPACES`
+| `"doi"`
+| The allowlist that is the feature flag. Comma-separated; a name that this
+build has no adapter or TTL policy for is ignored (a typo cannot take the read
+path down). **Absent or empty = off**: `remoteCachePolicy` returns OFF and
+`resolveRemoteKey` returns null, so every key answers from the dataset alone,
+exactly as before the cache existed.
+
+| `REMOTE_CACHE_READ_ONLY`
+| `"1"`
+| Serve-only. Stored entries answer; nothing is fetched and nothing is written.
+A key with no usable entry falls through to the dataset-only answer. **Only
+takes effect when the allowlist is non-empty** — `REMOTE_CACHE_READ_ONLY`
+alone is OFF, not read-only.
+
+| `REMOTE_CACHE_DISABLED`
+| `"1"`
+| The kill switch. Returns the OFF policy outright — reads *and* writes stop,
+including `POST /admin/remote-fetch`. The D1 rows and R2 blobs stay (nothing is
+deleted), so clearing the var resumes serving them.
+|===
+
+The flags are Worker `vars` and **must be changed in `wrangler.jsonc` and
+deployed** (`deploy.yml` on merge to `main`). They cannot be changed from the
+dashboard: the Cloudflare API refuses a standalone script-settings `PUT` from an
+API token (error 10405), and `wrangler deploy` carries the *whole* `vars` set
+from the file — a var set in the dashboard is silently reverted by the next
+deploy (`scripts/d1_flip.ts` `renderConfigFrom` spreads `config.vars`).
+Rolling the Worker back to a previous version is the one way to change them
+without a deploy — see <<kill-switch>>.
+
+=== 1.2 TTLs
+
+Per namespace (`DOI_TTL_POLICY`). An upstream `Cache-Control: max-age` is
+honoured within 60 s … 7 d; `no-store` is ignored.
+
+[cols="1,1,1,1"]
+|===
+| Namespace | Fresh | Stale window | Negative
+
+| `doi`
+| 6 h
+| 30 days (servable with a warning)
+| 1 h (`not_found` rows have no stale window)
+|===
+
+An entry is servable only while it is *current*: its `model_version`
+(`relaton/relaton@<schema ref>`) and `grammar_hash`
+(`sha256("<namespace>:<adapter grammar>+<relaton-ts version>")`) must match the
+running build. Invalidation is by version, never by deletion.
+
+=== 1.3 Response contract
+
+[cols="2,4"]
+|===
+| Header | Value
+
+| `X-Relaton-Cache` | `hit` · `stale` · `miss` · `negative` — the same header
+the dataset path sets (`hit`/`miss`), so `X-Relaton-Remote-Namespace` is what
+proves an answer came from the remote cache
+| `X-Relaton-Remote-Namespace` | `doi`
+| `X-Relaton-Remote-Age` | seconds since the item was fetched
+| `X-Relaton-Flavor` | `doi` / `nist` / `ietf` / `ieee` / `bipm` (present when set)
+| `ETag` | strong, quoted sha256, one per representation
+| `Cache-Control` | `public, max-age=<fresh left>, stale-while-revalidate=<stale left>`
+| `Warning` | `110 - "Response is stale"` (stale answers only)
+| `X-Relaton-Remote-Stale-Reason` | the revalidation failure, when the stale
+answer followed a failed refresh
+|===
+
+[cols="2,4"]
+|===
+| Outcome | Response
+
+| fresh `ok` entry | 200 (or 304 on `If-None-Match`), `X-Relaton-Cache: hit`
+| stale `ok` entry | 200 + `Warning: 110`, `X-Relaton-Cache: stale`; a refresh
+runs in the background (`waitUntil`) and its failure never reaches the response
+| source-confirmed miss | 404 problem + `X-Relaton-Cache: negative`, ≤ 1 h
+| upstream cannot answer, nothing stored | 503 + `Retry-After: 60`,
+`application/problem+json`, type `https://api.relaton.org/problems/remote-unavailable`
+— never a 404
+| 406 | the request named a representation this route cannot serve
+|===
+
+[[rollout-checklist]]
+== 2. Production rollout checklist
+
+Run the phases in order. Each numbered item is a gate: do not start the next
+phase until every box of the current one is ticked. Items marked *[owner]* need
+account access or a decision that is not an engineering call.
+
+=== Phase 0 — pre-flight (no flag set)
+
+* [ ] *[owner]* **Storage budget approved** — the figures in <<storage-budget>>: D1 `remote_cache` ≤ 100 MB (alert 50 MB), R2 `remote/` prefix ≤ 3 GB (alert 1.5 GB).
+
+* [ ] **Migration 0023 applied to both databases.** `deploy.yml` runs `scripts/d1_migrate.sh api-relaton-org` and `… api-relaton-org-shadow` on every push to `main`, so the deploy that merged #309 already did it. Verify on each database:
++
+[source,bash]
+----
+npx wrangler d1 execute api-relaton-org --remote \
+  --command "SELECT name, applied_at FROM d1_migrations WHERE name LIKE '0023%'"
+npx wrangler d1 execute api-relaton-org-shadow --remote \
+  --command "SELECT name, applied_at FROM d1_migrations WHERE name LIKE '0023%'"
+# and the objects themselves — expect 3 rows:
+npx wrangler d1 execute api-relaton-org --remote \
+  --command "SELECT name FROM sqlite_master WHERE name LIKE '%remote_cache%'"
+----
++
+Expect one `0023_remote_cache.sql` row and the objects `remote_cache`, `idx_remote_cache_valid_until`, `idx_remote_cache_status`.
+
+* [ ] *[owner]* **The admin surface answers.** `POST /admin/remote-fetch` with an empty body is the status probe. Before the flip it must answer 200 with `namespaces: []` (the cache is off), which proves `ADMIN_TOKEN` is set on the Worker and the token you hold matches:
++
+[source,bash]
+----
+curl -sS -X POST https://api.relaton.org/admin/remote-fetch \
+  -H "Authorization: Bearer $ADMIN_TOKEN" -H 'content-type: application/json' \
+  -d '{}' | jq '.cache'
+----
++
+A 403 means the token is wrong or unset (`tokenMatches` refuses when `ADMIN_TOKEN` is empty).
+
+* [ ] **Record the rollback target.** The Worker version deployed *before* the first flag deploy is the instant kill switch (<<kill-switch>>):
++
+[source,bash]
+----
+npx wrangler deployments list --name api-relaton-org   # or: npx wrangler rollback list
+----
+
+* [ ] **Record the budget baseline.** Run the queries in <<growth-check>> once and keep the output with the approval in the issue. Also record the current `relaton-api-data` bucket size (R2 → bucket → Metrics): the `remote/` budget is a share of a bucket that already holds the dataset.
+
+* [ ] **Record a dataset-read baseline.** Pick one dataset document and confirm it answers 200 before the flip; it must still answer 200 (with the same ETag) after every phase:
++
+[source,bash]
+----
+curl -sS -o /dev/null -w '%{http_code}\n' -H 'Accept: application/json' \
+  'https://api.relaton.org/v3/documents/ISO%2019115-1%3A2014'
+----
+
+* [ ] *[owner]* **Set the repo variables and secrets of `remote-cache-warm` and `remote-cache-alerts`** (names in <<warm-jobs>> and <<observability>>), or decide to run both by hand (`workflow_dispatch`). Merging this repository configures nothing.
+
+* [ ] *[owner]* **Decide who flips the flag** — the two flag changes are PRs to `relaton/relaton-api-js` (they cannot be done from this repo).
+
+=== Phase 1 — serve-only (`REMOTE_CACHE_READ_ONLY`)
+
+Enable the namespace and serve-only mode together, in one `relaton/relaton-api-js` PR that edits `wrangler.jsonc` `vars` (the PR rides the normal `deploy.yml` pipeline: typecheck → tests → bundle check → migrations → `wrangler deploy`):
+
+[source,diff]
+----
+   "vars": {
+     "API_VERSION": "3.0.0",
+     "LIVE_DB_ID": "c7c620c7-b102-4f85-9a8c-66c0fd3db246",
+-    "BLUEGREEN": "off"
++    "BLUEGREEN": "off",
++    "REMOTE_CACHE_NAMESPACES": "doi",
++    "REMOTE_CACHE_READ_ONLY": "1"
+   },
+----
+
+* [ ] PR opened, reviewed, merged (author: owner).
+* [ ] `deploy.yml` on `main` is green and `wrangler deploy` ran.
+* [ ] The probe shows the new state: `curl -sS -X POST https://api.relaton.org/admin/remote-fetch -H "Authorization: Bearer $ADMIN_TOKEN" -d '{}' | jq '.cache'` → `namespaces: ["doi"]`, `readOnly: true`, `entries: 0`.
+* [ ] **No user-visible change.** With an empty table every DOI still answers from the dataset alone: `readRemoteDocument` returns `not_applicable` when `policy.readOnly` and there is no entry. Confirm a DOI request still behaves as before the deploy (404 problem) and the dataset baseline still answers 200.
+* [ ] Wait 24 h: `/v3/documents/:key` error counts unchanged (the `relaton_api_requests` datapoints; Phase 4 queries on a 0-row cache).
+
+Why this phase exists: it proves the allowlist reaches the Worker, that the D1 migration is in place and that the read path is untouched — with the write path off. Nothing is fetched and nothing is written.
+
+=== Phase 2 — write-on-miss for `doi`
+
+One more `relaton/relaton-api-js` PR: same `wrangler.jsonc`, **delete** the `REMOTE_CACHE_READ_ONLY` line (leave `"REMOTE_CACHE_NAMESPACES": "doi"`):
+
+[source,diff]
+----
+     "BLUEGREEN": "off",
+     "REMOTE_CACHE_NAMESPACES": "doi",
+-    "REMOTE_CACHE_READ_ONLY": "1"
+   },
+----
+
+This is the PR that turns the cache on for writing; the Worker begins fetching, validating and storing DOI misses.
+
+* [ ] PR opened, reviewed, merged; `deploy.yml` green.
+* [ ] Probe: `readOnly: false`, `namespaces: ["doi"]`.
+* [ ] Run <<smoke-check>> immediately.
+
+[[smoke-check]]
+=== Phase 3 — smoke check (the acceptance gate)
+
+The DOI is the one from #308: a Wiley book with 25 `has-part` relations, so a cold fetch is the expensive path the cache exists for.
+
+[source,bash]
+----
+KEY='doi%3A10.1002%2F9781118653128'
+curl -i "https://api.relaton.org/v3/documents/${KEY}" | tee /tmp/remote-1.txt
+curl -i "https://api.relaton.org/v3/documents/${KEY}" | tee /tmp/remote-2.txt
+----
+
+**First request — cold miss (fetches, validates, stores).** Expect `HTTP/2 200` and:
+
+[cols="2,4"]
+|===
+| Header | Expected value
+
+| `x-relaton-cache` | `miss`
+| `x-relaton-remote-namespace` | `doi`
+| `x-relaton-remote-age` | `0`
+| `x-relaton-flavor` | `doi` (this DOI classifies to no specific flavor)
+| `etag` | `"<64 hex>"` — the sha256 of the stored JSON blob
+| `cache-control` | `public, max-age=21600, stale-while-revalidate=2592000`
+| `vary` | `Accept`
+| `server-timing` | includes `remote_fetch;desc="1"` (one adapter fetch) and `remote;dur=…`
+|===
+
+**Second request — served from the cache, no upstream call.** Expect `HTTP/2 200` and:
+
+[cols="2,4"]
+|===
+| Header | Expected value
+
+| `x-relaton-cache` | `hit`
+| `x-relaton-remote-namespace` | `doi`
+| `x-relaton-remote-age` | a small positive integer — seconds since the first fetch; it *increases* between two reads (a refetch would reset it to 0)
+| `etag` | identical to the first response
+| `cache-control` | `public, max-age=<21600 − age>, stale-while-revalidate=2592000`
+| `server-timing` | `remote;dur=…` and `d1;dur=…;desc="rows_read=…"` — **no `remote_fetch` counter**
+|===
+
+The three independent proofs that no upstream traffic was made:
+
+. no `remote_fetch` counter in the second `Server-Timing` (the counter is only added inside `refreshRemoteEntry`);
+. `x-relaton-remote-age` is greater than 0 and grows (the entry was not rewritten);
+. Analytics Engine holds exactly one `miss` datapoint for the key:
+
+[source,sql]
+----
+SELECT blob1 AS event, COUNT() AS n, SUM(_sample_interval) AS sampled
+FROM relaton_api_requests
+WHERE index1 = 'remote_cache' AND blob5 = 'doi:10.1002/9781118653128'
+  AND timestamp > NOW() - INTERVAL '1' HOUR
+GROUP BY event
+----
+
+Expect only `miss` (one row). A fresh hit writes **no** `remote_cache` datapoint at all — see <<measurable-today>> — so the absence of a second `miss` is the signal, not the presence of a `hit`.
+
+**Optional: the 304 path.** Send the ETag back; expect `304`, no body, the same headers, and a `not_modified` datapoint:
+
+[source,bash]
+----
+ETAG=$(awk -F': ' 'tolower($1)=="etag"{print $2}' /tmp/remote-2.txt | tr -d '\r')
+curl -i -H "If-None-Match: ${ETAG}" "https://api.relaton.org/v3/documents/${KEY}"
+----
+
+**Optional: the negative path.** A DOI that no agency holds answers `404` with `x-relaton-cache: negative` and a ≤ 1 h `cache-control`; a second request within the hour is served from the negative row without an upstream call (it records a `negative` datapoint, not a `miss`).
+
+**Pitfall.** `?flavor=` must equal the DOI's flavor (`doi` for a plain Crossref DOI, or `nist`/`ietf`/`ieee`/`bipm` for those DOIs) or `readRemoteDocument` returns `not_applicable` and the request gets the dataset-only 404. A smoke check should not add a `flavor=` query.
+
+=== Phase 4 — observe for a week
+
+Gate: all boxes ticked before widening anything or leaving the phase.
+
+* [ ] Daily for 7 days, record in the issue: event mix, upstream failure share, upstream p95, stale serves, `not_modified`, negative rows, distinct keys, D1/R2 estimate (queries in <<observability>>; the `remote-cache-alerts.yml` workflow does this and opens an issue when a threshold is crossed).
+* [ ] **The upstream error budget holds**: failure share < 5 % over 24 h, no host breaker stuck open (`POST /admin/remote-fetch` reports `hosts[]` with `open: false`).
+* [ ] **No negative-row runaway**: `not_found` rows < 40 % of the table.
+* [ ] **No stale-serve spike**: `stale / (stale + miss)` < 25 %.
+* [ ] **D1 growth stays inside the budget**: `remote_cache` estimate ≤ 50 MB.
+* [ ] **No `r2_miss` on remote entries** (a row whose blob is gone — they should never diverge: blobs are written before the row).
+* [ ] **No 503 spike** on `/v3/documents/:key` (`https://api.relaton.org/problems/remote-unavailable`).
+* [ ] Review: does the hit rate justify keeping writes on? (Until the `hit` datapoint follow-up lands, use `miss` vs. distinct-key growth — see <<measurable-today>>.)
+* [ ] Decide: stay on `doi`, roll back (<<kill-switch>>), or go to Phase 5.
+
+=== Phase 5 — extend to further namespaces
+
+A new upstream is a namespace plus an adapter, never a route change:
+
+. `packages/relaton-api/src/remote/adapters/<name>.ts` — `RemoteAdapter` (`namespace`, `grammarVersion`, `hosts`, `flavorOf`, `fetch`);
+. `src/remote/keys.ts` — a canonicalizer for the identifier shape (today only `canonicalizeRemoteKey` knows DOIs);
+. `src/remote/config.ts` — a `RemoteTtlPolicy` in `REMOTE_TTL_POLICIES` (the allowlist silently ignores any name not in that map);
+. `src/remote/adapters/doi.ts` — register the adapter in `REMOTE_ADAPTERS`;
+. `src/remote/upstream.ts` — add the host to `HOST_LIMITS` if it is not there (the default is concurrency 2, 200 ms gap);
+. a migration only if the namespace needs new columns (it should not: the rows are already namespaced).
+
+Then add the name to `REMOTE_CACHE_NAMESPACES` (e.g. `"doi,isbn"`) and deploy. Deploy the adapter **before** listing the name; a listed name with no adapter is ignored on read and the entry never stores.
+
+* [ ] Budget re-approved for the new namespace (its traffic is additive in the same 100 MB / 3 GB).
+* [ ] Adapter + tests merged; namespace listed in a second deploy.
+
+[[storage-budget]]
+== 3. Storage and capacity budget
+
+=== 3.1 The binding constraint
+
+`remote_cache` lives in the **live dataset database** (the `DB` binding — same
+database as `documents_v2`). That database is capacity-constrained and already
+close to its hard limit (relaton-api-js#252):
+
+[cols="2,2,2,3"]
+|===
+| Resource | Published limit | State (2026-12-19, #252) | Headroom
+
+| D1 database (`api-relaton-org` / `api-relaton-org-shadow`)
+| **10 GiB, hard — cannot be increased**
+| live lane 8.03 GiB · dark lane 8.14 GiB
+| 1.97 / 1.86 GiB free; the #188 backfill's worst case is +824 / +827 MB and
+the 06:59 UTC `d1-diff` sizes run left 636 / 513 MB free after it
+
+| D1 account storage
+| 1 TB (Workers Paid)
+| —
+| not the constraint
+
+| R2 bucket `relaton-api-data`
+| no per-bucket storage cap; 10 GB-month free, then $0.015/GB-month
+($0.0185 from 2027-01-01)
+| shared with the dataset blobs
+| budget the `remote/` prefix, not the bucket
+|===
+
+The D1 file size is **monotonic**: D1 has no `VACUUM`, so deleting rows frees
+pages for reuse but does not shrink the file (#252: a 465 MB clear left
+`file_size` unchanged). The remote-cache budget is therefore a *high-water
+mark*: the sweep must keep the table from ever setting a new peak.
+
+[NOTE]
+====
+The tracking issue speaks of "25 GB D1 / R2 limits". No such Cloudflare limit
+exists today: D1's per-database cap is 10 GB and R2 has no per-bucket storage
+cap. The figures above are the published limits as of 2026-12-25. See
+<<open-questions>>.
+====
+
+=== 3.2 Assumptions
+
+[cols="1,3,1,3"]
+|===
+| # | Assumption | Value | Basis
+
+| A1 | D1 bytes per `status='ok'` row | 0.62 KB | column sum + record header +
+page fill + two index entries (below)
+| A2 | D1 bytes per `status='not_found'` row | 0.40 KB | no hashes, no ETag, no
+`source_url`, no payload
+| A3 | Blend, 85 % `ok` / 15 % negative | 0.59 KB | A1/A2
+| A4 | Planning figure per row | 1 KB | safety ≈ ×1.7 for fragmentation, long
+DOIs, a longer `model_version`
+| A5 | Mean stored JSON payload *S* | 6 KB | live dataset items measured
+2026-12-25: RFC 8999 1.9 KB, OGC 00-028 1.4 KB, ISO 19115-1 4.9 KB; Crossref
+items add contributors and relation titles (the Wiley book's 25 `has-part`
+relations alone are ≈ 5 KB)
+| A6 | XML / JSON size ratio | 1.25 | measured on live items (RFC 8999: 2,348 B
+XML / 1,915 B JSON = 1.23)
+| A7 | R2 bytes per `ok` entry | 3 × S = 18 KB (planning 20 KB) | JSON *S* +
+XML 1.25 *S* + R2 object metadata ≈ 2.3 *S*; 3 *S* is the conservative factor.
+**YAML is not stored** — it is generated from the JSON on read
+| A8 | R2 bytes per `not_found` entry | 0 | no blob is written for a negative
+| A9 | Retention window | 30.25 days | 6 h fresh + 30 d stale; the sweep
+retires only past `stale_until`
+| A10 | New distinct keys per day *D* | measured | unknown at plan time; see
+the first-day check below
+|===
+
+*D1 row, `status='ok'`* (the columns come from `0023_remote_cache.sql`, the
+values from what `store.ts` writes):
+
+[cols="3,1"]
+|===
+| Column | Typical bytes
+
+| `namespace` `'doi'` | 3
+| `key` `'doi:10.1002/9781118653128'` | 30
+| `status` `'ok'` | 2
+| `flavor` `'doi'` | 3
+| `reason` (null) | 0
+| `model_version` `'relaton/relaton@<40 hex>'` | 56
+| `grammar_hash` (64 hex) | 64
+| `upstream_etag` | 40
+| `upstream_last_modified` (ISO-8601) | 29
+| `fetched_at` + `valid_until` + `stale_until` | 72
+| `source_url` | 50
+| `content_hash` (64 hex) | 64
+| `payload_bytes` | 6
+| *record payload* | *≈ 420*
+| record header, cell overhead, page fill (÷ 0.88) | ≈ 90
+| *table bytes* | *≈ 510*
+| `idx_remote_cache_valid_until` (valid_until + PK) | ≈ 70
+| `idx_remote_cache_status` (namespace, status + PK) | ≈ 45
+| **total per `ok` row** | **≈ 625 B**
+|===
+
+`payload_bytes` in D1 is the UTF-8 byte length of the stored JSON blob; the AE
+`double3` payload is the JS string length — close enough for dashboards, use
+D1 for the budget.
+
+=== 3.3 The model
+
+Rows at steady state ≈ 30 · *D* (a key is re-fetched when its stale window
+expires and `ON CONFLICT DO UPDATE` replaces the same row; a fresh-window hit
+adds nothing).
+
+----
+D1 bytes  ≈ 30 · D · 0.59 KB      (blend of 85 % ok / 15 % negative)
+R2 bytes  ≈ 30 · D · 0.85 · 18 KB (ok entries only)
+----
+
+[cols="1,1,1,1,1"]
+|===
+| New keys/day *D* | Rows after 30 d | D1 | R2 | Share of the D1 budget
+
+| 100  | 3,000   | 1.8 MB | 46 MB  | 1.8 %
+| 1,000 | 30,000  | 17.6 MB | 459 MB | 18 %
+| 5,000 | 150,000 | 88 MB  | 2.3 GB | 88 % — at the line
+| 10,000 | 300,000 | 176 MB | 4.6 GB | **over budget**
+|===
+
+=== 3.4 The budget (needs owner approval)
+
+[cols="2,1,1,3"]
+|===
+| Line | Budget | Alert at | Rationale
+
+| D1 `remote_cache` | **100 MB** | 50 MB | ≈ 1 % of the 10 GiB cap; ≈ 16–20 % of
+the post-#188 free space; ≈ 170,000 rows at A1/A2, ≈ 5,600 new keys/day at the
+30-day window
+| R2 `remote/` prefix | **3 GB** | 1.5 GB | matches 170,000 `ok` entries at
+18 KB; within the bucket's 10 GB-month free tier if the bucket total stays
+under it
+| D1/R2 cost | — | — | D1 $0.75/GB-month beyond 5 GB → 100 MB ≈ $0.075/month;
+R2 $0.015/GB-month → 3 GB ≈ $0.045/month. Rows written and R2 Class A puts are
+rounding noise (2 puts per stored entry; 1 M/month free)
+|===
+
+- [ ] *[owner]* Approved: D1 ≤ 100 MB, R2 `remote/` ≤ 3 GB.
+
+*First-day check.* The read-only phase observes nothing (no entries serve, so
+nothing is recorded), so *D* is first measurable on day 1 of Phase 2. Run the
+growth queries after 24 h and compare *D* with the table above; if *D* > 5,000,
+stop widening and run the sweep early.
+
+[[retention]]
+=== 3.5 Retention and eviction policy
+
+*Every remote entry is evictable.* The dataset is authoritative: the read path
+resolves the dataset first, and nothing in the dataset tables references
+`remote_cache`. A DOI that later becomes a dataset document leaves its remote
+row dead weight, collected at `stale_until`.
+
+[cols="1,3,3"]
+|===
+| Store | Rule
+
+| R2 (`remote/<namespace>/<sha256(identifier)>.{json,xml}`)
+| **R2 lifecycle rule, prefix `remote/`, expire 45 days after the last write.**
+A refresh re-puts the blob, which resets the object's age; an object dies only
+if its key has not been read or revalidated for 45 days. 45 d > the 30.25 d
+maximum serviceable age, so no servable entry ever loses its blob. R2 deletes
+are asynchronous: typically within 24 h.
+
+| D1 `remote_cache`
+| The `retire` job of `remote-cache-warm.yml` (<<warm-jobs>>), which deletes
+only two predicates: `status = 'ok'` and `stale_until < now` (past the stale
+window, no longer servable at all), and `status = 'not_found'` and
+`valid_until < now − 1 day` (dead 1 h after the write, with a day's grace
+against churn). Nothing else is deleted: never a dataset row, never a blob
+outside `remote/`. The sweep is ordered blob-first by construction (the
+lifecycle rule is age based and the row is retired a day after `stale_until`),
+so a crash cannot orphan a blob behind a live row. A row whose blob is gone is
+self-healing: the read answers `r2_miss` and refetches.
+|===
+
+The lifecycle rule is a one-time operator action (needs R2 write permission):
+
+[source,bash]
+----
+npx wrangler r2 bucket lifecycle add relaton-api-data remote-cache remote/ --expire-days 45
+npx wrangler r2 bucket lifecycle list relaton-api-data
+----
+
+Sweep cadence: the retire job runs daily with the warm job. The alert at 50 MB
+is the trigger to run it on demand if the table outruns the daily schedule.
+
+[[growth-check]]
+=== 3.6 Monthly growth check (SQL)
+
+Run on the live database (the database the Worker's `DB` binding names — the
+live lane moves between `api-relaton-org` and `api-relaton-org-shadow`; take
+the id from the Worker settings, as the workflows do).
+
+[source,sql]
+----
+-- 1. what is in the table, what will expire
+SELECT COUNT(*) AS entries,
+       SUM(status = 'ok') AS ok,
+       SUM(status = 'not_found') AS negative,
+       COALESCE(SUM(payload_bytes), 0) AS json_bytes,
+       MIN(fetched_at) AS oldest,
+       MAX(fetched_at) AS newest
+FROM remote_cache;
+
+-- 2. estimated spend against the budget (constants from §3.2)
+SELECT ROUND((SUM(status = 'ok') * 625 + SUM(status = 'not_found') * 400) / 1048576.0, 1) AS est_d1_mb,
+       ROUND(COALESCE(SUM(payload_bytes), 0) * 3 / 1073741824.0, 2) AS est_r2_gb
+FROM remote_cache;
+
+-- 3. growth by day (rows written that day and still present)
+SELECT substr(fetched_at, 1, 10) AS day, COUNT(*) AS rows,
+       COALESCE(SUM(payload_bytes), 0) AS json_bytes
+FROM remote_cache
+GROUP BY day ORDER BY day DESC LIMIT 30;
+
+-- 4. what the next sweep will retire
+SELECT status, COUNT(*) AS rows
+FROM remote_cache
+WHERE (status = 'ok'     AND stale_until < strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+   OR (status = 'not_found' AND valid_until < strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-1 day'))
+GROUP BY status;
+----
+
+`strftime('%Y-%m-%dT%H:%M:%fZ','now')` is the exact format `toISOString()`
+writes into the timestamp columns, so the string comparison is chronological.
+Do not use `datetime('now')` — its space-separated form sorts wrong against the
+`T`-separated stored values.
+
+== 4. Edge caching contract and revalidation
+
+=== 4.1 The contract
+
+[cols="2,5"]
+|===
+| Header | Contract
+
+| `ETag`
+| Strong (`"…"`, no `W/`), one per representation. JSON = the sha256 of the
+stored JSON blob (`content_hash` in D1 — a JSON 304 therefore costs one D1 PK
+read, no R2 get, no body). XML = sha256 of the stored XML. YAML = sha256 of the
+YAML generated from the JSON on each request.
+
+| `Cache-Control`
+| `public, max-age=<fresh left>, stale-while-revalidate=<stale left>`. `max-age`
+counts **down** from 21,600 s (6 h) as the entry ages; after `valid_until` it is
+0 and the rest of the 30-day window is `stale-while-revalidate`. An answer can
+never advertise more freshness than the entry has left.
+
+| `Vary`
+| `Accept` — the three representations negotiate.
+
+| `If-None-Match`
+| Compared weakly (both sides strip `W/`), `*` matches. On a match: `304`, no
+body, the same provenance headers.
+|===
+
+=== 4.2 Purge and revalidation
+
+There is no purge API and no deletion-based invalidation. An entry changes in
+exactly three ways:
+
+. **TTL expiry → stale-while-revalidate.** At `valid_until` the entry stops
+  being fresh; the next read answers immediately with `Warning: 110` +
+  `X-Relaton-Cache: stale` and starts one background refresh (`waitUntil`,
+  deduplicated per key in the isolate). The refresh rewrites the row and both
+  blobs; the ETag changes iff the content changed.
+. **Version invalidation.** `grammar_hash` / `model_version` mismatch (a
+  mapping revision, a relaton-ts bump, a schema change) makes the entry
+  non-current: it answers nothing and is refetched on the next access. A
+  stale-grammar entry is *not* served even when the upstream is down — it was
+  invalidated on purpose.
+. **Operator action.** The kill switch, the retire sweep, or the lifecycle rule.
+
+*Downstream caches.* Because `max-age` is bounded by the remaining freshness, a
+well-behaved cache revalidates with the Worker no later than `valid_until`, and
+after that may serve stale only up to `stale_until` (that is what
+`stale-while-revalidate` asks for). Because the ETag is the content hash, a
+changed item always comes back as a new ETag → 200; an unchanged one → 304. No
+purge is needed: nothing downstream can hold an entry as fresh past its
+`valid_until`, and the Worker itself never serves a wrong ETag.
+
+*Upstream failure during revalidation.* The stale answer already went out; the
+failed refresh writes nothing and records `revalidate_failed`; the entry keeps
+answering stale until `stale_until`. When nothing is stored at all, the answer
+is `503` + `Retry-After: 60` (never a 404 — a consumer must fall back to its own
+flavor path, not cache "not found").
+
+=== 4.3 What is never cached
+
+* **A `503` or any transient failure is never stored as a document.** Only two
+  results write: `item` (validated, identity-matching, model-valid) and
+  `not_found` (the upstream said so in so many words). A timeout, a 5xx, a
+  breaker-open, an identity mismatch (`identity_rejected`) or an unsupported
+  agency (`unsupported`) writes nothing to D1 or R2.
+* A `503` carries no `ETag` and no `Cache-Control` — only `Retry-After: 60` and
+  `application/problem+json` (`https://api.relaton.org/problems/remote-unavailable`).
+* The one negative that *is* cached is a **source-confirmed absence**:
+  `doi.org/ra` says the DOI is not registered, or Crossref answers 404 →
+  `404` + `X-Relaton-Cache: negative` + `Cache-Control: public, max-age=<≤3600
+  left>` for at most 1 h, no `ETag`. A DataCite DOI stores nothing at all, so a
+  real DOI is never poisoned as absent.
+* A warning on the stale path is not a cache failure: `Warning: 110` +
+  `X-Relaton-Remote-Stale-Reason` is how a consumer knows the answer is old.
+
+=== 4.4 The missing edge tier (follow-up from #309)
+
+The Workers edge cache (`caches.default`), which the flavors and search routes
+use, is **not** used for remote entries — PR #309 left it out deliberately
+("once the TTLs are proven in production"). Today a repeat costs one D1 PK
+read plus one R2 get, and a JSON 304 costs the D1 read alone. The follow-up is
+small: a version-stamped edge entry keyed by the grammar hash, so an
+invalidation rev does not need a purge.
+
+Until then, do not expect a `Cache-Control` hit to spare the Worker's D1/R2
+reads; the header contract exists for clients and any CDN in front.
+
+== 5. Write protection
+
+* **The public API is read-only.** `GET`/`HEAD /v3/documents/{key}` is the only
+  route that reaches the remote cache, and only after the dataset has no
+  document for the key (`remoteDocumentResponse` runs on a dataset miss and
+  returns nothing at all when the cache is off). There is no public write
+  endpoint and no URL parameter that stores anything.
+* **Fetching is server-side and adapter-bound.** Only an adapter of the running
+  build can reach an upstream, only the hosts named in that adapter
+  (`doi.ts`: `https://doi.org/ra/` and `https://api.crossref.org/works`), and
+  only for the namespace it owns. There is no caller-supplied URL — **no SSRF
+  surface**. The identifier is percent-encoded with the gem's own `escape`
+  (everything but `A-Za-z0-9_.-~` is escaped, space to `+`), so a DOI cannot
+  add a query, a path escape, or a host.
+* **The operator door** is `POST /admin/remote-fetch`, gated by `ADMIN_TOKEN`:
+  `Authorization: Bearer <token>`, constant-time compare, 403 when the secret is
+  unset. It accepts at most 20 identifiers per request (`WARM_MAX_IDENTIFIERS`),
+  each warmed through the same adapter, validation and guard rails as a cold
+  read; anything that is not a remote key of an allowlisted namespace is
+  reported `skipped`. With no identifiers it is the status probe (namespaces
+  on, row/byte counts, per-host breaker state).
+* **Guard rails** (`src/remote/upstream.ts`): 6 s per attempt inside a 15 s
+  fetch budget; at most 3 attempts, retried only on a throttle, a 5xx or a
+  transport failure; back-off from `Retry-After` (delta-seconds only) or
+  `X-Rate-Limit-Interval`, and a `Retry-After` over 2 s is obeyed by abandoning
+  the call; per-host concurrency 3 (Crossref) / 2 (doi.org) with a 100 ms gap;
+  a per-host circuit breaker (5 consecutive failures → 30 s, then one probe);
+  concurrent misses of one key share one fetch.
+* **The allowlist is the only door**: a namespace not in `REMOTE_CACHE_NAMESPACES`
+  is never read, never written, and never warmed.
+
+[[warm-jobs]]
+== 6. Refresh and warming jobs
+
+=== 6.1 Where the scheduler lives: GitHub Actions here, not a Worker cron
+
+**Decision: a GitHub Actions cron in this repository**
+(`.github/workflows/remote-cache-warm.yml`), calling the existing
+`POST /admin/remote-fetch`.
+
+Why not a Worker cron:
+
+* The warm list is computed from Analytics Engine SQL — an *account* API that
+  needs an API token; a Worker cannot query its own AE dataset from inside a
+  request and has no such token.
+* The Worker has no scheduled handler today (`wrangler.jsonc` has no
+  `triggers.crons`); adding one would be a `relaton/relaton-api-js` change and
+  a deploy for every tuning iteration, and it would put upstream-fetch bursts
+  on the Worker's own request budget.
+* The retirement sweep and the alerts live here too, next to the budget and the
+  rollout; the secrets pattern (`CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID`,
+  AE SQL over `curl`) is the one the sibling workflows already use.
+* The job is not latency-critical: a GH cron may start up to ~15 min late, and
+  a missed run is simply retried the next day.
+
+Downside accepted: the job depends on the public API being up. A failed run
+changes nothing.
+
+=== 6.2 What the job does
+
+. **Rank** the top-N remote keys from Analytics Engine (7 days), excluding keys
+  whose only activity is a negative hit;
+. **Warm** them in small chunks through `POST /admin/remote-fetch`, with a
+  per-chunk outcome summary;
+. **Back off globally** when the upstream pushes back;
+. **Retire** rows past their window (opt-in, `apply=true`).
+
+Secrets (set in this repository; **none is configured by merging the file**):
+`RELATON_ADMIN_TOKEN` (the Worker's `ADMIN_TOKEN`), `CLOUDFLARE_API_TOKEN`
+(Account Analytics Read, Workers Scripts Read, and — for retire — D1 Edit),
+`CLOUDFLARE_ACCOUNT_ID`. Repo variable `REMOTE_CACHE_WARM_ENABLED=1` turns the
+daily schedule on; unset, the schedule job is skipped and only
+`workflow_dispatch` runs.
+
+=== 6.3 The warm list
+
+[source,sql]
+----
+SELECT blob5 AS key, SUM(_sample_interval) AS events
+FROM relaton_api_requests
+WHERE index1 = 'remote_cache'
+  AND timestamp > NOW() - INTERVAL '7' DAY
+  AND blob5 LIKE 'doi:%'
+  AND blob1 IN ('miss', 'stale', 'negative_expired', 'not_modified')
+GROUP BY key ORDER BY events DESC LIMIT 200
+----
+
+A key is ranked by the events it *caused*: a miss (a stored item), a stale
+serve, an expired negative, a 304 — a key whose only event is a cached negative
+does not rank. A fresh-window hit writes no `remote_cache` datapoint (see
+<<measurable-today>>), so this under-counts the hottest keys — good enough for
+a first warming job and for the top-N that matters: every key in the list has
+already cost an upstream call.
+
+Chunk size 5, not 20: the endpoint warms identifiers one at a time with a 15 s
+fetch budget each, so 20 cold keys can hold one HTTP request open for minutes
+and blow a proxy's ~100 s response timeout. Five keeps a request under ~75 s
+worst case.
+
+=== 6.4 Global back-off
+
+After each chunk the job reads the answer's `cache.hosts[]` (the breaker state
+of the isolate that served the request) and the per-identifier `outcome`:
+
+* any host `open: true`, or 3+ `failed` in one chunk → sleep 600 s and **stop
+  the run**; the remaining keys wait for the next schedule;
+* 1–2 `failed` → pause 30 s before the next chunk;
+* a 403 → the token is wrong → fail the job with a message (no retry).
+
+This is the run-level half of the back-off; the per-host breaker, the
+concurrency limits and the `Retry-After` handling inside the Worker are the
+other half (they protect the upstream from a burst of public reads too).
+
+=== 6.5 Retirement
+
+`retire` runs in the same workflow. It is a **dry run by default**: it counts
+what would go and writes the table to the step summary. With
+`workflow_dispatch` + `apply: true` it deletes, in batches of 500, exactly the
+rows of <<retention>>. The R2 blobs are not deleted here —
+the lifecycle rule handles them (and never before the row is stale).
+
+=== 6.6 Runbook
+
+[source,bash]
+----
+# see what would be warmed, without warming
+gh workflow run remote-cache-warm.yml -f source=top -f limit=20 -f dry_run=true
+# warm the top 50 keys now
+gh workflow run remote-cache-warm.yml -f source=top -f limit=50
+# warm a specific list (one identifier per line in the input)
+gh workflow run remote-cache-warm.yml -f source=inline -f identifiers=$'10.1002/9781118653128\n10.1109/IEEESTD.2018.8407191'
+# count what the sweep would retire
+gh workflow run remote-cache-warm.yml -f source=skip -f apply_retire=false
+# and delete it
+gh workflow run remote-cache-warm.yml -f source=skip -f apply_retire=true
+----
+
+[[observability]]
+== 7. Observability and alerts
+
+[[measurable-today]]
+=== 7.1 What is measurable today
+
+One Analytics Engine datapoint per *remote event*, index `remote_cache`, in the
+same dataset as every served request (`relaton_api_requests`):
+
+[cols="1,1,4"]
+|===
+| Field | Name | Meaning
+
+| `index1` | — | `remote_cache`
+| `blob1` | event | `hit` `stale` `miss` `negative` `negative_expired`
+`not_modified` `unsupported` `upstream_error` `identity_rejected`
+`revalidate_failed` `r2_miss`
+| `blob2` | namespace | `doi`
+| `blob3` | host | upstream host that answered (`api.crossref.org`, `doi.org`)
+| `blob4` | reason | low-cardinality reason (`crossref_404`, `timeout`, …)
+| `blob5` | key | canonical key, capped at 128 chars
+| `double1` | 1 | a constant, for `SUM`
+| `double2` | upstream ms |
+| `double3` | payload bytes | JS string length of the JSON
+| `double4` | cache age (s) |
+| `double5` | upstream calls |
+| `double6` | retries |
+| `double7` | 304 flag |
+| `double8` | stale-serve flag |
+|===
+
+[IMPORTANT]
+====
+**A fresh-window hit writes no `remote_cache` datapoint.** `read.ts` observes
+`miss` on store, `stale`, `negative`, `negative_expired`, `not_modified`,
+`r2_miss`, `upstream_error`, `identity_rejected`, `revalidate_failed`,
+`unsupported` — but the `at < validUntil` branch of `readRemoteDocument` calls
+`storedDocumentOf(..., "hit")` and returns without `observe`. The `hit` value
+is in the `RemoteEvent` union and in the README's enumeration, but nothing
+emits it.
+
+Until a one-line follow-up adds `observe(env, key, "hit", …)` to that branch,
+the probes that remain are: the `miss` count (upstream calls — the thing the
+cache exists to remove), `stale`, `not_modified`, `negative`, and the `key`
+blob. A hit rate can be bounded as `served = distinct_keys_served − misses`,
+and the per-request datapoint's `cacheHit` flag counts remote *and* dataset
+hits together (they share the route label `/v3/documents/:key`).
+
+This is the first item in <<open-questions>>; it does not block the rollout
+(the smoke check, `X-Relaton-Cache: hit` and `X-Relaton-Remote-Age` prove a hit
+without it).
+====
+
+=== 7.2 Queries
+
+[source,sql]
+----
+-- Q1  event mix, last 24 h
+SELECT blob1 AS event, SUM(_sample_interval) AS n
+FROM relaton_api_requests
+WHERE index1 = 'remote_cache' AND timestamp > NOW() - INTERVAL '1' DAY
+GROUP BY event ORDER BY n DESC;
+
+-- Q2  upstream failure share, last hour: failures / attempts
+SELECT blob1 AS event, SUM(_sample_interval) AS n
+FROM relaton_api_requests
+WHERE index1 = 'remote_cache' AND timestamp > NOW() - INTERVAL '1' HOUR
+  AND blob1 IN ('miss', 'stale', 'upstream_error', 'revalidate_failed', 'identity_rejected')
+GROUP BY event;
+
+-- Q3  upstream latency p95 by host, last 24 h
+SELECT blob3 AS host,
+       quantileWeighted(0.95, double2, _sample_interval) AS upstream_p95_ms,
+       SUM(_sample_interval) AS n
+FROM relaton_api_requests
+WHERE index1 = 'remote_cache' AND blob3 != ''
+  AND timestamp > NOW() - INTERVAL '1' DAY
+GROUP BY host ORDER BY n DESC;
+
+-- Q4  top keys by events, last 7 days (the warm list)
+SELECT blob5 AS key, SUM(_sample_interval) AS events
+FROM relaton_api_requests
+WHERE index1 = 'remote_cache' AND blob5 LIKE 'doi:%'
+  AND blob1 IN ('miss', 'stale', 'negative_expired', 'not_modified')
+  AND timestamp > NOW() - INTERVAL '7' DAY
+GROUP BY key ORDER BY events DESC LIMIT 200;
+
+-- Q5  distinct keys that cost an upstream call, last 24 h
+SELECT blob5 AS key, SUM(_sample_interval) AS misses
+FROM relaton_api_requests
+WHERE index1 = 'remote_cache' AND blob1 = 'miss' AND blob5 != ''
+  AND timestamp > NOW() - INTERVAL '1' DAY
+GROUP BY key ORDER BY misses DESC LIMIT 500;
+----
+
+D1 side (the live database):
+
+[source,sql]
+----
+-- Q6  negative-row share
+SELECT status, COUNT(*) AS rows FROM remote_cache GROUP BY status;
+
+-- Q7  D1/R2 estimate — see §3.6 query 2
+
+-- Q8  distinct keys held
+SELECT COUNT(*) AS keys FROM remote_cache WHERE status = 'ok';
+----
+
+`POST /admin/remote-fetch` with an empty body returns `entries`, `ok`,
+`negative`, `payloadBytes` (JSON bytes only) and the per-host breaker state —
+the cheap status probe for the dashboard and the workflows.
+
+=== 7.3 Thresholds
+
+[cols="2,1,1,3"]
+|===
+| Signal | Window | Alert | Action
+
+| upstream failure share
+(`upstream_error + revalidate_failed + identity_rejected`) / (`miss + stale +
+that`) | 1 h | > 5 % warn; > 20 % alert
+| > 20 %: set `REMOTE_CACHE_DISABLED`; the upstream is down or we are throttled
+| `revalidate_failed` | 1 h | > 10 warn; > 100 alert | the stale path is still
+serving; check the upstream
+| stale share `stale / (stale + miss)` | 1 h | > 25 % warn; > 50 % alert | the
+upstream is slow or the TTL is too short
+| `identity_rejected` | 1 h | any | upstream data changed (held DOI ≠
+requested) — look at the reason
+| `r2_miss` | 1 h | any | row without blob — divergence (should be ~0)
+| negative rows | snapshot | > 40 % of the table | > 60 %: stop write-on-miss
+and find who is probing absent DOIs
+| negative growth | 1 day | > 1,000 rows/day | > 5,000 rows/day
+| D1 estimate | snapshot | > 50 MB | > 100 MB → hard budget, sweep now
+| R2 `remote/` bytes | snapshot | > 1.5 GB | > 3 GB → hard budget
+| `unsupported` | 1 h | informational | non-Crossref agencies (DataCite) —
+expected, not a failure
+|===
+
+=== 7.4 Where the alerts live
+
+* **`remote-cache-alerts.yml`** (this repository, daily 07:52 UTC + manual):
+  runs Q1, Q2, Q3 and the status probe (rows, negative share, D1/R2 estimate),
+  applies the thresholds above,
+  writes a table to the step summary, and opens or updates one tracking issue
+  `remote cache: alert` in this repository — closing it when every signal is
+  clear. Same shape as the sibling latency-budget job.
+  Gated by repo variable `REMOTE_CACHE_ALERTS_ENABLED=1`; secrets
+  `CLOUDFLARE_API_TOKEN` (Account Analytics Read, Workers Scripts Read,
+  D1 Read), `CLOUDFLARE_ACCOUNT_ID`, `RELATON_ADMIN_TOKEN`.
+* **Cloudflare dashboard** (*[owner]*, for the human view, not the alert):
+  Workers & Pages → `api-relaton-org` → Logs/Metrics; Workers Analytics Engine
+  → dataset `relaton_api_requests` with the queries above.
+* **Workers Logs** carries the structured lines for the alert-worthy events
+  (`upstream_error`, `revalidate_failed`, `r2_miss`, `unsupported`):
+  `{"event":"upstream_error","namespace":"doi","key":"doi:…","reason":"timeout","upstream_ms":…}`
+  (single-line JSON, readable with `wrangler tail --format json`).
+* **Neither the workflow nor this repo creates a Cloudflare-side alert.** A
+  dashboard chart is not an alert; if the owner wants one, it is a
+  notification on the AE SQL query.
+
+[[kill-switch]]
+== 8. Kill switch and rollback
+
+=== 8.1 The kill switch (config)
+
+`REMOTE_CACHE_DISABLED: "1"` in `relaton/relaton-api-js` `wrangler.jsonc`
+`vars`, merged to `main` → `deploy.yml` deploys it. Reads and writes stop at
+once; the D1 rows and R2 blobs stay, so clearing the var resumes serving them.
+Unsetting `REMOTE_CACHE_NAMESPACES` has the same effect (both produce the OFF
+policy).
+
+Expect the change to take one CI run (typecheck, tests, bundle check,
+migrations, deploy) — minutes, not seconds.
+
+*Expected client behaviour.* The `/v3/documents/{key}` route answers exactly as
+it did before #308: the dataset has no document, the remote path returns
+`not_applicable`, and the route gives its ordinary 404 problem (or the key is
+simply not there). A client on the API tier treats a miss or an error as "ask
+my own flavor path": https://github.com/relaton/relaton/issues/910[relaton/relaton#910]
+keeps the order local cache → API → flavor and never lets an API miss break a
+fetch the flavor can answer. So the DOI fetch goes back to the Ruby gem's
+`Relaton::Doi` parser — slower, but correct.
+
+*Dataset reads are unaffected* in every state: the dataset is resolved first
+and the remote path only runs on a dataset miss; with the kill switch on,
+`resolveRemoteKey` returns null before any D1 read.
+
+*The parking state.* `REMOTE_CACHE_READ_ONLY: "1"` (with the allowlist set) is
+the middle: stored entries answer, nothing is fetched and nothing is written.
+Use it when the upstream is in trouble (stale serves keep working) rather than
+turning the whole cache off.
+
+=== 8.2 Rollback
+
+[cols="2,3,2"]
+|===
+| Situation | Action | Recovery time
+
+| Bad flag deploy (e.g. wrong namespace) | `npx wrangler deployments list`, then
+`npx wrangler rollback <version-id>` to the **immediately preceding** version
+| seconds
+
+| Cache behaving badly but the code is fine | kill switch PR (§8.1) |
+one deploy
+
+| Bad Worker code | the README runbook: `npx wrangler rollback list` /
+`rollback <version>`; a bad deploy is reverted without touching D1/R2 |
+seconds
+|===
+
+Two cautions:
+
+* A rollback reverts the *whole* script version, which carries the `vars` and
+  the D1 binding of that version. Only roll back to the immediately preceding
+  version: rolling further would also undo a blue-green promotion
+  (`LIVE_DB_ID`/`BLUEGREEN`) — the same hazard the README's runbook warns about
+  for a plain deploy. If a promote happened in between, roll forward with a
+  flag PR instead.
+* Rolling back does not delete anything. The rows and blobs stay; the next
+  deploy that enables the cache serves them again (entries older than
+  `stale_until` are dead and refetched).
+
+[[open-questions]]
+== 9. Open questions
+
+. **The `hit` datapoint is never emitted** (§7.1). A one-line follow-up in
+  `src/remote/read.ts` closes it; recommended before Phase 4 so the week of
+  observation has a true hit rate. Without it, the smoke check and the headers
+  still prove a hit.
+. **"25 GB D1 / R2 limits"** in the issue text does not match the published
+  limits: D1 is 10 GB per database (not raiseable) and R2 has no per-bucket
+  storage cap. This plan budgets against the 10 GB cap because the live
+  database is at ~8 GiB. Is there a different (account-level) limit the owner
+  had in mind?
+. **Who holds the Cloudflare tokens for the two workflows**, and does the
+  owner want the alerts as a repository issue (the proposal) or as a
+  Cloudflare notification?
+. **The Workers Paid plan** — the cost lines assume it (AE 10 M datapoints/
+  month included, D1 storage $0.75/GB-month beyond 5 GB, R2 10 GB-month free).
+  Confirm.
+. **`flavor` in the stored item.** PR #309 left `ext.flavor` unset on the
+  stored item and records the classified flavor in the D1 `flavor` column
+  (and `X-Relaton-Flavor`) instead. Should a NIST/IETF/BIPM/IEEE DOI carry the
+  flavor's item class? A `grammar_hash` bump would invalidate entries.
+. **A DataCite namespace.** A DataCite DOI is a miss today (not a cached
+  miss). DataCite is the second-largest registration agency — worth its own
+  adapter, and the budget must be re-approved before it is listed.
+. **Warming competes with public reads for the upstream's request budget.**
+  The job runs at 03:41 UTC and is capped at a few small chunks; is there a
+  peak-hour blackout to add?
